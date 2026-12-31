@@ -1,0 +1,365 @@
+extends Node2D
+
+enum State { WALK, SLEEP }
+
+const WALK_SPEED := 300.0
+const PET_WINDOW := Vector2i(200, 200)
+
+var speed: float = WALK_SPEED
+var direction: Vector2 = Vector2.RIGHT
+var window_size: Vector2 = Vector2(PET_WINDOW)
+
+var idle_timer: float = 0.0
+var is_idling: bool = false
+var is_dragging: bool = false
+var drag_offset: Vector2 = Vector2()
+var last_mouse: Vector2 = Vector2()
+var velocity: Vector2 = Vector2.ZERO
+var state: State = State.WALK
+var follow_mouse: bool = true    # pet moves along with your mouse movements
+var click_through: bool = false
+var _active_tween: Tween = null
+
+var animated_sprite: AnimatedSprite2D
+var area: Area2D
+var popup_menu: PopupMenu
+var audio_player: AudioStreamPlayer
+var label: Label
+var cpu_particles: CPUParticles2D
+var timer: Timer
+var sub_window: Window
+func _setup_walk_animation() -> void:
+	var sheet: Texture2D = load("res://Walk.png")
+	var frames := animated_sprite.sprite_frames
+	if frames == null:
+		frames = SpriteFrames.new()
+		animated_sprite.sprite_frames = frames
+
+	if frames.has_animation("walk_right"):
+		frames.remove_animation("walk_right")
+	frames.add_animation("walk_right")
+	frames.set_animation_speed("walk_right", 10.0)
+
+	var make_idle := not frames.has_animation("Idle")
+	if make_idle:
+		frames.add_animation("Idle")
+
+	# Left edge of each knight (the spacing in the sheet is uneven)
+	for x in [30, 97, 169, 242, 315, 366, 434, 504]:
+		var tex := AtlasTexture.new()
+		tex.atlas = sheet
+		tex.region = Rect2(x, 22, 50, 64)
+		frames.add_frame("walk_right", tex)
+		if make_idle and frames.get_frame_count("Idle") == 0:
+			frames.add_frame("Idle", tex)
+
+	animated_sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+func _ready() -> void:
+	_setup_nodes()
+	_setup_window()
+	_setup_menu()
+
+	if not InputMap.has_action("flip"):
+		InputMap.add_action("flip")
+		var key := InputEventKey.new()
+		key.keycode = KEY_F
+		InputMap.action_add_event("flip", key)
+
+	last_mouse = Vector2(DisplayServer.mouse_get_position())
+	play_animation("walk_right")
+	load_pet_config()
+	timer.start()
+
+	if Engine.is_embedded_in_editor():
+		print("Turn off 'Embed Game on Next Play' in the Game tab, or the pet cannot move.")
+
+# Finds a node anywhere under this one, or creates it if it is missing
+func _find_or_add(node_name: String, type: Variant, parent: Node) -> Node:
+	var node := find_child(node_name, true, false)
+	if node == null:
+		node = type.new()
+		node.name = node_name
+		parent.add_child(node)
+	return node
+
+func _setup_nodes() -> void:
+	animated_sprite = find_child("AnimatedSprite2D", true, false)
+	if animated_sprite:
+		animated_sprite.position = Vector2(PET_WINDOW) / 2.0
+
+	area = _find_or_add("Area2D", Area2D, animated_sprite if animated_sprite else self)
+	if area.find_children("*", "CollisionShape2D", false, false).is_empty():
+		var shape := CollisionShape2D.new()
+		var rect := RectangleShape2D.new()
+		rect.size = Vector2(96, 96)
+		shape.shape = rect
+		area.add_child(shape)
+	area.input_pickable = true
+	get_window().physics_object_picking = true
+	area.input_event.connect(_on_area_input)
+	area.mouse_entered.connect(func():
+		if animated_sprite:
+			animated_sprite.scale = Vector2(1.3, 1.3)
+	)
+	area.mouse_exited.connect(func():
+		if animated_sprite:
+			animated_sprite.scale = Vector2(1.0, 1.0)
+	)
+
+	label = _find_or_add("Label", Label, self)
+	label.position = Vector2(55, 52)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	audio_player = _find_or_add("AudioStreamPlayer", AudioStreamPlayer, self)
+	if audio_player.stream == null and ResourceLoader.exists("res://blipSelect.wav"):
+		audio_player.stream = load("res://blipSelect.wav")
+
+	cpu_particles = _find_or_add("CPUParticles2D", CPUParticles2D, self)
+	cpu_particles.position = Vector2(100, 80)
+	cpu_particles.one_shot = true
+	cpu_particles.emitting = false
+	cpu_particles.amount = 12
+	cpu_particles.direction = Vector2.UP
+	cpu_particles.initial_velocity_min = 40.0
+	cpu_particles.initial_velocity_max = 80.0
+	cpu_particles.scale_amount_min = 3.0
+	cpu_particles.scale_amount_max = 5.0
+
+	timer = _find_or_add("Timer", Timer, self)
+	timer.wait_time = 5.0
+	timer.one_shot = false
+	timer.timeout.connect(_on_timer_timeout)
+
+	popup_menu = _find_or_add("PopupMenu", PopupMenu, self)
+
+	sub_window = _find_or_add("Window", Window, self)
+	sub_window.visible = false
+	sub_window.size = Vector2i(300, 200)
+	sub_window.borderless = false
+	sub_window.close_requested.connect(sub_window.hide)
+
+func _setup_window() -> void:
+	# Lets the menu and second window appear outside the small pet window
+	get_window().gui_embed_subwindows = false
+	DisplayServer.window_set_size(PET_WINDOW)
+
+func _setup_menu() -> void:
+	popup_menu.clear()
+	var items := ["Sit", "Walk", "Say hello aloud", "Open website", "Show clock",
+		"Second window", "Copy greeting", "Toggle mouse follow", "Toggle click-through"]
+	for i in items.size():
+		popup_menu.add_item(items[i], i)
+	popup_menu.id_pressed.connect(_on_menu_pressed)
+
+func _physics_process(delta: float) -> void:
+	var mouse := Vector2(DisplayServer.mouse_get_position())
+	if delta > 0.0:
+		velocity = velocity if mouse == last_mouse else (mouse - last_mouse) / delta
+	last_mouse = mouse
+
+	if is_dragging:
+		move_window(mouse - drag_offset)
+		return
+
+	if popup_menu.visible:
+		velocity = Vector2.ZERO
+		return
+
+	if follow_mouse and velocity.length() > 10.0:
+		
+		move_window(Vector2(DisplayServer.window_get_position()) + velocity * delta)
+		velocity = velocity.lerp(Vector2.ZERO, minf(1.0, 8.0 * delta))
+
+	if state == State.SLEEP:
+		face_mouse_x()
+		return
+
+	if is_idling:
+		idle_timer -= delta
+		if idle_timer <= 0.0:
+			is_idling = false
+			speed = WALK_SPEED
+			play_animation("walk_right")
+		return
+
+	var pos := Vector2(DisplayServer.window_get_position()) + direction * speed * delta
+	move_window(pos)
+
+	var usable := DisplayServer.screen_get_usable_rect()
+	if pos.x <= usable.position.x:
+		direction.x = absf(direction.x)
+	elif pos.x >= usable.end.x - window_size.x:
+		direction.x = -absf(direction.x)
+	if pos.y <= usable.position.y:
+		direction.y = absf(direction.y)
+	elif pos.y >= get_taskbar_y() - window_size.y:
+		direction.y = -absf(direction.y)
+
+	if animated_sprite:
+		animated_sprite.flip_h = direction.x < 0.0
+
+# Keeps the window on the screen and above the taskbar
+func move_window(pos: Vector2) -> void:
+	var usable := DisplayServer.screen_get_usable_rect()
+	pos.x = clampf(pos.x, usable.position.x, usable.end.x - window_size.x)
+	pos.y = clampf(pos.y, usable.position.y, get_taskbar_y() - window_size.y)
+	DisplayServer.window_set_position(Vector2i(pos))
+
+func play_animation(anim: StringName) -> void:
+	if animated_sprite and animated_sprite.sprite_frames and animated_sprite.sprite_frames.has_animation(anim):
+		animated_sprite.play(anim)
+
+func maybe_idle() -> void:
+	if state == State.WALK and not is_dragging and randf() < 0.3:
+		is_idling = true
+		idle_timer = randf_range(1.0, 3.0)
+		speed = 0.0
+		play_animation("Idle")
+
+func _on_area_input(_viewport: Node, event: InputEvent, _shape_idx: int) -> void:
+	if event is InputEventMouseButton and event.pressed:
+		if event.button_index == MOUSE_BUTTON_LEFT:
+			is_dragging = true
+			drag_offset = Vector2(DisplayServer.mouse_get_position() - DisplayServer.window_get_position())
+			flash_pet()
+		elif event.button_index == MOUSE_BUTTON_RIGHT:
+			popup_menu.popup(Rect2i(DisplayServer.mouse_get_position(), Vector2i.ZERO))
+
+func _input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		if event.button_index == MOUSE_BUTTON_LEFT and not event.pressed and is_dragging:
+			is_dragging = false
+			bounce()
+		elif event.pressed:
+			if event.double_click and event.button_index == MOUSE_BUTTON_LEFT:
+				print("double click!")
+				say_something("hi!")
+			elif event.button_index == MOUSE_BUTTON_WHEEL_UP:
+				print("scrolled up!")
+
+	if event.is_action_pressed("flip") and animated_sprite:
+		animated_sprite.flip_v = not animated_sprite.flip_v
+
+func bounce() -> void:
+	if not animated_sprite:
+		return
+	if _active_tween and _active_tween.is_valid():
+		_active_tween.kill()
+	_active_tween = create_tween()
+	_active_tween.tween_property(animated_sprite, "offset:y", -30.0, 0.15)
+	_active_tween.tween_property(animated_sprite, "offset:y", 0.0, 0.15)
+
+func _on_menu_pressed(id: int) -> void:
+	match id:
+		0:
+			print("sit!")
+			set_state(State.SLEEP)
+		1:
+			set_state(State.WALK)
+		2:
+			speak_hello()
+		3:
+			open_website()
+		4:
+			update_clock_label()
+		5:
+			open_second_window()
+		6:
+			copy_greeting()
+		7:
+			follow_mouse = not follow_mouse
+		8:
+			click_through = not click_through
+			if click_through:
+				set_passthrough_box()
+			else:
+				DisplayServer.window_set_mouse_passthrough(PackedVector2Array())
+
+func set_state(new_state: State) -> void:
+	state = new_state
+	is_idling = false
+	speed = WALK_SPEED
+	match state:
+		State.WALK:
+			play_animation("walk_right")
+			label.text = "walking!"
+		State.SLEEP:
+			play_animation("Idle")
+			label.text = "zzz..."
+
+func _on_timer_timeout() -> void:
+	if state == State.SLEEP:
+		return
+	say_something(["hi!", "hello!", "yay!"].pick_random())
+	maybe_idle()
+
+func say_something(line: String) -> void:
+	label.text = line
+	label.visible = true
+	if audio_player.stream:
+		audio_player.play()
+	cpu_particles.restart()
+	cpu_particles.emitting = true
+
+func flash_pet() -> void:
+	if not animated_sprite:
+		return
+	if animated_sprite.material is ShaderMaterial:
+		var mat := animated_sprite.material as ShaderMaterial
+		mat.set_shader_parameter("flash", 1.0)
+		create_tween().tween_property(mat, "shader_parameter/flash", 0.0, 0.2)
+	else:
+		animated_sprite.modulate = Color(2, 2, 2)
+		create_tween().tween_property(animated_sprite, "modulate", Color.WHITE, 0.2)
+
+func face_mouse_x() -> void:
+	if animated_sprite:
+		var mouse_x := DisplayServer.mouse_get_position().x
+		var win_x := DisplayServer.window_get_position().x
+		animated_sprite.flip_h = mouse_x < win_x + window_size.x / 2.0
+
+func update_clock_label() -> void:
+	var time := Time.get_time_dict_from_system()
+	if time.hour < 12:
+		label.text = "good morning! %02d:%02d" % [time.hour, time.minute]
+		label.position.x = 40
+	else:
+		label.text = "%02d:%02d" % [time.hour, time.minute]
+
+func save_pet_config() -> void:
+	var config := ConfigFile.new()
+	config.set_value("pet", "name", "Bob")
+	config.save("user://pet.cfg")
+
+func load_pet_config() -> void:
+	var config := ConfigFile.new()
+	if config.load("user://pet.cfg") != OK:
+		save_pet_config()
+		config.load("user://pet.cfg")
+	print("Pet name: ", config.get_value("pet", "name", "Bob"))
+
+func get_taskbar_y() -> float:
+	var usable := DisplayServer.screen_get_usable_rect()
+	return usable.end.y
+
+func set_passthrough_box() -> void:
+	DisplayServer.window_set_mouse_passthrough(PackedVector2Array([
+		Vector2(52, 52), Vector2(148, 52), Vector2(148, 148), Vector2(52, 148)
+	]))
+
+func open_second_window() -> void:
+	sub_window.position = DisplayServer.screen_get_position() + Vector2i(400, 300)
+	sub_window.show()
+
+func open_website() -> void:
+	OS.shell_open("https://hackclub.com")
+
+func copy_greeting() -> void:
+	DisplayServer.clipboard_set("hi!")
+
+func speak_hello() -> void:
+	var voices := DisplayServer.tts_get_voices_for_language("en")
+	if not voices.is_empty():
+		DisplayServer.tts_speak("hello!", voices[0])
+	else:
+		print("No English voice. Check Project Settings > Audio > General > Text to Speech.")
